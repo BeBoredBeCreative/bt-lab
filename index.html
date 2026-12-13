@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BT lab</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 720px; margin: 2em auto; padding: 0 1em; background: #111; color: #eee; }
+  button { font: inherit; padding: .6em 1.2em; margin: .3em .3em .3em 0; border-radius: 6px; border: 0; background: #f5c542; color: #111; cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  #result { font-size: 1.2em; margin: 1em 0; padding: .8em; border-radius: 6px; background: #222; }
+  pre { background: #000; padding: 1em; border-radius: 6px; white-space: pre-wrap; word-break: break-all; font-size: 12px; max-height: 50vh; overflow: auto; }
+</style>
+</head>
+<body>
+<h1>BT lab (v3)</h1>
+<p>This only asks the synth to say its name over Bluetooth MIDI. It writes nothing to the synth.</p>
+<ol>
+  <li>Unplug the synth's USB cable and switch it on (stock M-VAVE firmware).</li>
+  <li>Close nRF Connect on your phone so it isn't holding the connection.</li>
+  <li>Click <b>Connect</b>, pick the synth, then click <b>Ask identity</b>.</li>
+</ol>
+<button id="connect">Connect</button>
+<button id="ask" disabled>Ask identity</button>
+<button id="note" disabled>Play test note</button>
+<button id="uni" disabled>Universal identity</button>
+<button id="copy">Copy log</button>
+<div id="result">Not connected.</div>
+<pre id="log"></pre>
+<script>
+const MIDI_SVC = "03b80e5a-ede8-4b33-a751-6ce34ec4c700";
+const MIDI_CHR = "7772e5db-3868-4112-a1a9-f2669d106bf3";
+const HS_QUERY = [0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7];
+const HS_FULL = [0xF0, 0x00, 0x32, 0x45, 0x08, 0x00, 0x00, 0x40, 0x00, 0x7E, 0x01, 0xF7];
+const $ = (id) => document.getElementById(id);
+const hex = (a) => Array.from(a, (b) => b.toString(16).padStart(2, "0")).join(" ");
+const errText = (e) => (e && (e.name || "") + " " + (e.message || "")).trim() || String(e);
+const log = (t) => { $("log").textContent += new Date().toLocaleTimeString() + "  " + t + "\n"; };
+const result = (t) => { $("result").textContent = t; };
+let chr = null, inSysex = false, buf = [], got = false;
+
+function unpack7(s) {
+  const out = []; let acc = 0, nb = 0;
+  for (const b of s) { acc |= (b & 0x7F) << nb; nb += 7; while (nb >= 8) { out.push(acc & 0xFF); acc >>>= 8; nb -= 8; } }
+  return out;
+}
+function onSysex(m) {
+  log("SysEx in: " + hex(m));
+  const d = unpack7(m.slice(1, -1));
+  if (d.length >= 7 && d[0] === 0 && d[1] === 0x59 && d[2] === 0x11) {
+    const z = d.indexOf(0, 6);
+    const txt = String.fromCharCode(...d.slice(6, z < 0 ? Math.min(d.length, 33) : z));
+    got = true;
+    result("The synth answered over Bluetooth: " + txt);
+    log("IDENTITY: " + txt);
+  }
+}
+// any SysEx that is not the update identity is still shown in the log by onSysex
+// BLE MIDI: header byte, then [timestamp, status, data...]; SysEx may span packets
+function onPacket(p) {
+  log("BLE in: " + hex(p));
+  let i = 1;
+  while (i < p.length) {
+    const b = p[i];
+    if (inSysex) {
+      if (b < 0x80) { buf.push(b); i++; continue; }
+      if (p[i + 1] === 0xF7) { buf.push(0xF7); inSysex = false; onSysex(buf); i += 2; continue; }
+      i++; continue;
+    }
+    if (p[i + 1] === 0xF0) { inSysex = true; buf = [0xF0]; i += 2; continue; }
+    i += 2;
+    while (i < p.length && p[i] < 0x80) i++;
+  }
+}
+function blePacket(msg) {
+  const ts = Math.floor(performance.now()) & 0x1FFF;
+  const hi = 0x80 | ((ts >> 7) & 0x3F), lo = 0x80 | (ts & 0x7F);
+  return new Uint8Array([hi, lo, ...msg.slice(0, -1), lo, 0xF7]);
+}
+async function sendShort(msg, name) {
+  const ts = Math.floor(performance.now()) & 0x1FFF;
+  const p = new Uint8Array([0x80 | ((ts >> 7) & 0x3F), 0x80 | (ts & 0x7F), ...msg]);
+  log("send " + name + ": " + hex(p));
+  if (chr.properties.writeWithoutResponse) await chr.writeValueWithoutResponse(p); else await chr.writeValue(p);
+}
+async function send(msg, name) {
+  const p = blePacket(msg);
+  log("send " + name + ": " + hex(p));
+  if (chr.properties.writeWithoutResponse) await chr.writeValueWithoutResponse(p);
+  else await chr.writeValue(p);
+}
+$("connect").onclick = async () => {
+  if (!navigator.bluetooth) { result("This browser has no Web Bluetooth. On iPhone, open this page inside the Bluefy app."); return; }
+  try {
+    const AE40 = "0000ae40-0000-1000-8000-00805f9b34fb";
+    let dev;
+    log("step 1: choose device");
+    try {
+      dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "FM-1" }], optionalServices: [MIDI_SVC, AE40] });
+    } catch (e) {
+      log("name filter failed (" + errText(e) + "), showing all devices");
+      dev = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [MIDI_SVC, AE40] });
+    }
+    log("device: " + dev.name);
+    dev.addEventListener("gattserverdisconnected", () => { log("disconnected"); result("Disconnected."); $("ask").disabled = true; $("note").disabled = true; $("uni").disabled = true; });
+    log("step 2: connect");
+    const gatt = await dev.gatt.connect();
+    log("step 3: open MIDI service");
+    const svc = await gatt.getPrimaryService(MIDI_SVC);
+    chr = await svc.getCharacteristic(MIDI_CHR);
+    chr.addEventListener("characteristicvaluechanged", (e) => onPacket(new Uint8Array(e.target.value.buffer)));
+    await chr.startNotifications();
+    log("Bluetooth MIDI ready");
+    try {
+      const ae = await gatt.getPrimaryService(AE40);
+      const n = await ae.getCharacteristic("0000ae42-0000-1000-8000-00805f9b34fb");
+      n.addEventListener("characteristicvaluechanged", (e) => log("AE42 in: " + hex(new Uint8Array(e.target.value.buffer))));
+      await n.startNotifications();
+      log("listening on AE42 too (read only)");
+    } catch (e) { log("AE40 not opened: " + errText(e)); }
+    result("Connected to " + dev.name + ". Click Ask identity.");
+    $("ask").disabled = false; $("note").disabled = false; $("uni").disabled = false;
+  } catch (e) { result("Could not connect: " + errText(e)); log("error: " + errText(e)); }
+};
+$("ask").onclick = async () => {
+  got = false;
+  result("Asking...");
+  try {
+    for (let t = 0; t < 3 && !got; t++) {
+      await send(HS_QUERY, "identity query");
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    if (!got) { await send(HS_FULL, "full identity query"); await new Promise((r) => setTimeout(r, 1500)); }
+    if (!got) result("No identity answer over Bluetooth. Click Copy log and paste it to Claude.");
+  } catch (e) { result("Send failed: " + errText(e)); log("error: " + errText(e)); }
+};
+$("note").onclick = async () => {
+  try {
+    await sendShort([0x90, 60, 100], "note on C4");
+    await new Promise((r) => setTimeout(r, 600));
+    await sendShort([0x80, 60, 0], "note off C4");
+    result("Sent a test note. Did the synth play a sound?");
+  } catch (e) { result("Send failed: " + errText(e)); log("error: " + errText(e)); }
+};
+$("uni").onclick = async () => {
+  got = false;
+  try {
+    await send([0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7], "universal identity request");
+    await new Promise((r) => setTimeout(r, 2000));
+    result("Sent. If a 'SysEx in' line appeared in the log, the synth answered.");
+  } catch (e) { result("Send failed: " + errText(e)); log("error: " + errText(e)); }
+};
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("result").textContent + "\n" + $("log").textContent); result($("result").textContent + " (log copied)"); }
+  catch (e) { log("copy failed, select the log by hand"); }
+};
+</script>
+</body>
+</html>
